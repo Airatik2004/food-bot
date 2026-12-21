@@ -10,7 +10,7 @@ import time
 from datetime import datetime, timedelta, timezone
 
 from .gemini import Gemini
-from .logic import FoodBot
+from .logic import FoodBot, HELP, parse_day_arg
 from .store import SheetStore, to_num
 from .telegram import Telegram
 
@@ -135,6 +135,52 @@ def make_ai(store):
     return ai
 
 
+READ_ONLY = ("⚠️ Дневник доступен только для чтения. Проверь место на Google Диске "
+             "и доступ к таблице. Пока доступны /day и /help.")
+
+
+def read_only_poll(bot, tg):
+    """Не трогаем Входящие: их обработает обычный запуск после восстановления записи."""
+    if not bot.chat_id:
+        raise RuntimeError("Не задан TELEGRAM_CHAT_ID")
+    updates = tg.get_updates(0)
+    if not updates:
+        return 0
+    last = int(to_num(bot.s.state.get("last_update_id"), 0))
+    if max(u["update_id"] for u in updates) < last:
+        last = 0  # Telegram сменил последовательность после долгого перерыва
+    answered = 0
+    for update in updates:
+        if update["update_id"] <= last:
+            continue
+        callback = update.get("callback_query") or {}
+        m = update.get("message") or update.get("edited_message") or callback.get("message") or {}
+        if str(m.get("chat", {}).get("id")) != bot.chat_id:
+            continue
+        parts = str(m.get("text") or "").strip().split(maxsplit=1)
+        cmd = parts[0].split("@")[0].lower() if parts else ""
+        if callback:
+            tg.answer_callback(callback["id"], "Дневник доступен только для чтения")
+        if cmd in ("/day", "/report"):
+            try:
+                day = parse_day_arg(parts[1] if len(parts) > 1 else "", bot.today())
+            except (ValueError, OverflowError):
+                day = None
+            body = bot.day_report(day) if day else "Уточни дату, например /day вчера."
+        elif cmd in ("/help", "/start"):
+            body = HELP.format(start=bot.s.setting("day_start"))
+        elif cmd == "/status":
+            body = "Сохранение приостановлено. Проверю доступ при следующем запуске."
+        else:
+            body = "Не записано. Когда доступ восстановится, отправь сообщение ещё раз с датой и временем."
+        bot.send(READ_ONLY + "\n\n" + body, reply_to=m.get("message_id"))
+        answered += 1
+    # Подтверждаем только выданный пакет после успешной отправки ответов.
+    # Следующие сообщения, если они уже есть, остаются неподтверждёнными.
+    tg.get_updates(max(u["update_id"] for u in updates) + 1)
+    return answered
+
+
 def main():
     tg = Telegram(env("TELEGRAM_TOKEN"))
     store = SheetStore(service_account(), env("SPREADSHEET_ID")).load()
@@ -142,6 +188,12 @@ def main():
     bot = FoodBot(store, tg, ai, env("TELEGRAM_CHAT_ID", required=False))
 
     via_script = receiver_alive(store.state.get("receiver"))
+    if store.read_only:
+        if via_script:
+            log.warning("Приёмщик активен, сообщения останутся во Входящих до восстановления записи")
+            return
+        log.info("Telegram: только чтение, отправлено ответов: %d", read_only_poll(bot, tg))
+        return
     updates = pending_updates(store, tg, via_script)
     with Typing(tg, bot.chat_id, active=updates):
         count = handle_all(bot, updates)

@@ -732,6 +732,53 @@ def test_gemini_retry_delay():
     assert len(s.entries) == 1 and s.entry(1)["time"] == "2026-11-09 11:45"
 
 
+def test_sheet_read_only_fallback():
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from bot.store import SheetStore
+    from bot.schema import SHEET_ENTRIES, SHEET_INBOX, SHEET_PURCHASES
+    s = SheetStore.__new__(SheetStore)
+    Store.__init__(s)
+    s.sheet_ids, s.row_counts, s.col_counts = {}, {}, {}
+    sh = s.sh = Mock()
+    sh.fetch_sheet_metadata.return_value = {"sheets": [
+        {"properties": {"sheetId": i, "title": name, "gridProperties": {"columnCount": 37}}}
+        for i, name in enumerate([SHEET_ENTRIES, SHEET_PURCHASES, SHEET_INBOX])]}
+    err = RuntimeError("permission denied")
+    err.response = SimpleNamespace(status_code=403)
+    sh.batch_update.side_effect = err
+    sh.values_batch_get.return_value = {"valueRanges": [
+        {"values": [["id"], [1, "2026-11-09", "2026-11-09 08:30"]]}] + [{}] * 7}
+    assert s.load().read_only and s.entry(1)["time"].endswith("08:30")
+    assert sh.values_batch_get.call_args.args[0][0].endswith("!A:AK")
+    assert sh.batch_update.call_count == 1
+    sh.values_batch_update.assert_not_called()
+    try:
+        s.flush()
+    except PermissionError:
+        pass
+    else:
+        raise AssertionError("нельзя записывать в режиме чтения")
+
+
+def test_read_only_commands():
+    from bot.main import read_only_poll
+    s, tg, ai, bot, clock = make()
+    s.read_only = True
+    updates = [dict(msg(i, T(9, 9), text), update_id=i)
+               for i, text in enumerate(["/day", "/help", "яйца", "/day"], 1)]
+    updates[-1]["message"]["chat"]["id"] = 777
+    queue = updates.copy()
+    def get(offset):
+        queue[:] = [u for u in queue if u["update_id"] >= offset]
+        return queue.copy()
+    tg.get_updates = get
+    assert read_only_poll(bot, tg) == 3
+    assert "Сегодня" in tg.sent[0]["text"] and "08:30" in tg.sent[1]["text"]
+    assert "Не записано" in tg.sent[2]["text"]
+    assert not s.entries and not ai.calls and read_only_poll(bot, tg) == 0
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
