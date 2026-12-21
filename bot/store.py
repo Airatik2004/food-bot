@@ -60,6 +60,7 @@ def _next_row(rows):
 
 class Store:
     def __init__(self):
+        self.read_only = False
         self.settings: dict = dict(DEFAULT_SETTINGS)
         self.norms: list[dict] = []      # key, name, value, type, unit
         self.entries: list[dict] = []
@@ -203,6 +204,18 @@ class SheetStore(Store):
         self.sheet_ids = {}
 
     def load(self):
+        try:
+            return self._load()
+        except Exception as exc:
+            # Google может разрешить чтение, но запретить расширение листа
+            # (например, после превышения лимита Диска владельца).
+            if getattr(getattr(exc, "response", None), "status_code", None) != 403:
+                raise
+            self.read_only = True
+            log.warning("Google Sheets: 403. Повторяю загрузку без изменений в таблице.")
+            return self._load()
+
+    def _load(self):
         meta = self.sh.fetch_sheet_metadata(
             {"fields": "properties.locale,sheets.properties"})
         locale = str(meta.get("properties", {}).get("locale", "en_US"))
@@ -212,11 +225,13 @@ class SheetStore(Store):
             self.row_counts[p["title"]] = p.get("gridProperties", {}).get("rowCount", 1000)
             self.col_counts[p["title"]] = p.get("gridProperties", {}).get("columnCount", 26)
             self.sheet_ids[p["title"]] = p["sheetId"]
-        self._ensure_sheets()
-        self._ensure_cols(SHEET_ENTRIES, len(ENTRY_COLS))
+        if not self.read_only:
+            self._ensure_sheets()
+            self._ensure_cols(SHEET_ENTRIES, len(ENTRY_COLS))
 
         L = lambda cols: col_letter(len(cols) - 1)
-        ranges = [f"'{SHEET_ENTRIES}'!A:{L(ENTRY_COLS)}", f"'{SHEET_DAYS}'!A:{L(DAY_COLS)}",
+        last = col_letter(min(self.col_counts[SHEET_ENTRIES], len(ENTRY_COLS)) - 1)
+        ranges = [f"'{SHEET_ENTRIES}'!A:{last}", f"'{SHEET_DAYS}'!A:{L(DAY_COLS)}",
                   f"'{SHEET_DICT}'!A:{L(DICT_COLS)}", f"'{SHEET_NORMS}'!A:E",
                   f"'{SHEET_SETTINGS}'!A:B", f"'{SHEET_STATE}'!A:B",
                   f"'{SHEET_PURCHASES}'!A:E", f"'{SHEET_INBOX}'!A:C"]
@@ -227,7 +242,7 @@ class SheetStore(Store):
         vr = [x.get("values", []) for x in res["valueRanges"]]
         entries, days, dct, norms, settings, state, purchases, inbox = vr[:8]
         self.supps = _rows_to_dicts(vr[8], SUPP_COLS) if len(vr) > 8 else []
-        if entries and len(entries[0]) < len(ENTRY_COLS):  # заголовки новых колонок
+        if not self.read_only and entries and len(entries[0]) < len(ENTRY_COLS):  # заголовки новых колонок
             headers = ["Группа фото", "Варианты", "Ответ бота (id)",
                        *[f"{NUTRIENT_NAMES[k][0]}, {NUTRIENT_NAMES[k][1]}" for k in EXTRA_NUTRIENTS],
                        "Отправлено (МСК)", "Вопрос о времени (id)"]
@@ -304,6 +319,8 @@ class SheetStore(Store):
             self.row_counts[title] = have + add
 
     def flush(self):
+        if self.read_only:
+            raise PermissionError("Google Sheets: таблица доступна только для чтения")
         data = []
         last_col = col_letter(len(ENTRY_COLS) - 1)
         for e in self.entries:
