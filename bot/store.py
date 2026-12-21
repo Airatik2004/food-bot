@@ -50,7 +50,7 @@ def to_cell(v):
 DEFAULT_SETTINGS = {
     "tolerance": 10, "day_start": "05:00", "caffeine_cutoff": "17:00", "ask_time": "21:00",
     "report_time": "21:30", "deadline": "01:00", "reminder_every": 30,
-    "live_window": 15, "model": "gemini-3.6-flash", "web_search": "да",
+    "live_window": 15, "model": "gemini-3.6-flash", "web_search": "нет", "fallback_model": "gemini-3.5-flash-lite",
 }
 
 
@@ -129,6 +129,11 @@ class Store:
         self.dictionary.append(row)
         self._new_dict.append(row)
         return row
+
+    def update_dict(self, row, values):
+        row.update(values)
+        if row not in self._new_dict:
+            self._new_dict.append(row)
 
     def add_purchase(self, item: dict):
         row = {c: item.get(c, "") for c in PURCHASE_COLS}
@@ -223,11 +228,13 @@ class SheetStore(Store):
         entries, days, dct, norms, settings, state, purchases, inbox = vr[:8]
         self.supps = _rows_to_dicts(vr[8], SUPP_COLS) if len(vr) > 8 else []
         if entries and len(entries[0]) < len(ENTRY_COLS):  # заголовки новых колонок
+            headers = ["Группа фото", "Варианты", "Ответ бота (id)",
+                       *[f"{NUTRIENT_NAMES[k][0]}, {NUTRIENT_NAMES[k][1]}" for k in EXTRA_NUTRIENTS],
+                       "Отправлено (МСК)", "Вопрос о времени (id)"]
+            start = max(len(entries[0]), ENTRY_COLS.index("media_group"))
             self.sh.values_batch_update(body={"valueInputOption": "RAW", "data": [
-                {"range": f"'{SHEET_ENTRIES}'!AE1:{col_letter(len(ENTRY_COLS) - 1)}1",
-                 "values": [["Группа фото", "Варианты", "Ответ бота (id)",
-                             *[f"{NUTRIENT_NAMES[k][0]}, {NUTRIENT_NAMES[k][1]}"
-                               for k in EXTRA_NUTRIENTS]]]}]})
+                {"range": f"'{SHEET_ENTRIES}'!{col_letter(start)}1:{L(ENTRY_COLS)}1",
+                 "values": [headers[start - ENTRY_COLS.index("media_group"):]]}]})
         self.entries = _rows_to_dicts(entries, ENTRY_COLS)
         for e in self.entries:
             for k in ("day", "time", "question_msg_id", "file_id", "text", "media_group",
@@ -313,6 +320,8 @@ class SheetStore(Store):
                 row.update(day_formulas(r, self.formula_sep))
                 data.append({"range": f"'{SHEET_DAYS}'!A{r}:{col_letter(len(DAY_COLS)-1)}{r}",
                              "values": [[to_cell(row.get(c)) for c in DAY_COLS]]})
+        if self._new_dict:
+            self._ensure_rows(SHEET_DICT, max(x["_row"] for x in self._new_dict))
         for x in self._new_dict:
             r = x["_row"]
             data.append({"range": f"'{SHEET_DICT}'!A{r}:{col_letter(len(DICT_COLS)-1)}{r}",

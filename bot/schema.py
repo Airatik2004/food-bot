@@ -26,11 +26,11 @@ SHEET_PURCHASES = "Покупки"
 SHEET_INBOX = "Входящие"
 SHEET_SUPPS = "Бады"
 
-# Порядок колонок листа «Записи» (A..AK)
+# Порядок колонок листа «Записи» (A..AM)
 ENTRY_COLS = ["id", "day", "time", "kind", "text", "item", "place", "variant",
               "amount", "grams", *BASE_NUTRIENTS, "status", "question", "answers",
               "source", "msg_id", "question_msg_id", "file_id", "media_group", "options",
-              "reply_msg_id", *EXTRA_NUTRIENTS]
+              "reply_msg_id", *EXTRA_NUTRIENTS, "sent_at", "time_question"]
 
 # Порядок колонок листа «Итоги» (A..W). Нутриенты и approx заполняются формулами.
 DAY_COLS = ["day", "phase", *BASE_NUTRIENTS, "approx", "report_at", "last_reminder",

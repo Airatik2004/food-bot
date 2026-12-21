@@ -9,6 +9,8 @@ from zoneinfo import ZoneInfo
 from .schema import (ANSWER, APPROX, CHANGED, CLOSED, FOOD_DONE, NEED_ASK, NEW, NOT_FOOD,
                      NUTRIENT_NAMES, NUTRIENTS, OK, OPEN, RECEIPT, WAITING)
 from .store import Store, to_num
+from .meals import (CLOCK, LABEL_QUESTION, MEALS, SKIP_LABEL, as_moscow,
+                    meal_time, read_label, time_reply)
 
 log = logging.getLogger("logic")
 MSK = ZoneInfo("Europe/Moscow")
@@ -22,6 +24,8 @@ RECEIPT_SRC = "чек"
 HELP = """Привет! Я записываю, что ты ешь, и считаю КБЖУ.
 
 • Пиши или говори голосом: «сырный суп из ВкусВилла», «раф из Surf 400 мл». Можно фото блюда или этикетки.
+• В одном сообщении можно указать «в 08:30 яйца, в 14:00 рис» или «два часа назад». Без времени беру время сообщения. Если назван только приём пищи, уточню время.
+• Фото этикетки с КБЖУ присылай ответом на вопрос. Проверенный продукт запомню.
 • На каждую запись отвечаю разбором и полной картиной дня: калории, БЖУ, сахар, клетчатка, минералы против нормы. Если чего-то не хватает (граммы, место, вкус), сразу спрошу — отвечай кнопкой или реплаем. Можно «как вчера».
 • Чек: пришли фото — сохраню покупки и спрошу, что из этого ты съел. В подписи можно сразу написать: «съел хлеб, 4 куска».
 • Ошибся — просто отредактируй сообщение, я пересчитаю.
@@ -207,7 +211,7 @@ class FoodBot:
             self.tg.send(chat, f"Твой chat id: {chat}\nДобавь его в секрет TELEGRAM_CHAT_ID на GitHub.")
             return
         if chat != self.chat_id:
-            log.info("Сообщение из чужого чата %s — пропускаю", chat)
+            log.info("Пропущено сообщение из другого чата")
             return
         self.activity = True
         if "edited_message" in u:
@@ -237,7 +241,6 @@ class FoodBot:
             if ask and (text.startswith("/") or len(text) < 50):
                 day = parse_day_arg(ask.group(1), self.today())
                 if day:
-                    self.process_new()
                     return self.send(self.day_report(day), reply_to=m["message_id"])
                 if text.startswith("/"):
                     return self.send("Не понял, за какой день. Например: /day вчера, /day 15.11, "
@@ -264,14 +267,21 @@ class FoodBot:
         # Ответ на вопрос бота?
         target = None
         rt = m.get("reply_to_message")
+        if self.handle_time_reply(text, rt, ts):
+            return
         if rt:
             target = self.entry_by_question(rt["message_id"])
+        if not rt and text.strip().lower() == SKIP_LABEL.lower():
+            labels = [e for e in self.s.entries if e["status"] == WAITING
+                      and LABEL_QUESTION in str(e["question"])]
+            if len(labels) == 1:
+                target = labels[0]
         if not target and self.s.state.get("awaiting"):
             target = self.s.entry(self.s.state["awaiting"])
             if target and target["status"] != WAITING:
                 target = None
         if target and target.get("source") == RECEIPT_SRC:
-            self.receipt_answer(target, text, kind, file_id, m["message_id"])
+            self.receipt_answer(target, text, kind, file_id, m["message_id"], ts)
             return
         if target:
             self.apply_answer(target, text, self.media(kind, file_id), reply_to=m["message_id"])
@@ -303,7 +313,7 @@ class FoodBot:
         self.s.day(day)  # создать строку дня, если её нет
         if day > str(self.s.state.get("current_day") or ""):
             self.s.set_state("current_day", day)
-        self.s.add_entry(day=day, time=self.stamp(ts), kind=kind, text=text, status=NEW,
+        self.s.add_entry(day=day, time=self.stamp(ts), sent_at=self.stamp(ts), kind=kind, text=text, status=NEW,
                          msg_id=m["message_id"], file_id=file_id, media_group=group)
 
     def redo_album(self, rows, file_id, text):
@@ -316,7 +326,9 @@ class FoodBot:
             if str(self.s.state.get("awaiting")) == str(e["id"]):
                 self.s.set_state("awaiting", "")
         files = [x for x in str(first.get("file_id") or "").split(",") if x] + [file_id]
-        new = self.s.add_entry(day=first["day"], time=first["time"], kind=first["kind"],
+        sent = as_moscow(first.get("sent_at") or first["time"])
+        new = self.s.add_entry(day=assign_day(sent, self.t("day_start")), time=self.stamp(sent),
+                               sent_at=self.stamp(sent), kind=first["kind"],
                                text=(re.sub(r"\s*\[фото:.*\]\s*$", "", first["text"], flags=re.S)
                                      + " " + text).strip(),
                                status=NEW, msg_id=first["msg_id"], file_id=",".join(dict.fromkeys(files)),
@@ -334,6 +346,7 @@ class FoodBot:
         first = rows[0]
         if all(e["status"] == NEW for e in rows):
             first["text"] = text
+            first["source"] = ""
             self.s.touch(first)
             return
         for e in rows:
@@ -344,7 +357,9 @@ class FoodBot:
             if str(self.s.state.get("awaiting")) == str(e["id"]):
                 self.s.set_state("awaiting", "")
         kind, file_id = self.parse_media(m)
-        new = self.s.add_entry(day=first["day"], time=first["time"], kind=first["kind"],
+        sent = datetime.fromtimestamp(m["date"], MSK)
+        new = self.s.add_entry(day=assign_day(sent, self.t("day_start")), time=self.stamp(sent),
+                               sent_at=self.stamp(sent), kind=first["kind"],
                                text=text, status=NEW, msg_id=mid,
                                file_id=first.get("file_id") or file_id,
                                media_group=first.get("media_group", ""),
@@ -401,14 +416,15 @@ class FoodBot:
         if cmd in ("/start", "/help"):
             self.send(HELP.format(start=self.s.setting("day_start")))
         elif cmd in ("/day", "/report"):
-            self.process_new()
             self.send(self.day_report(self.today()))
         elif cmd == "/status":
-            open_ = [e for e in self.s.entries if e["status"] in OPEN]
+            open_ = [e for e in self.s.entries if e["status"] in OPEN or
+                     (e.get("time_question") and e["status"] in COUNTED)]
             if not open_:
                 self.send("Всё уточнено 👌")
             else:
-                lines = [f"• {e['day']}: {self.label(e) or e['text'][:40]} — {e['status']}" for e in open_]
+                lines = [f"• {e['day']}: {self.label(e) or e['text'][:40]} — "
+                         f"{'уточнить время' if e.get('time_question') else e['status']}" for e in open_]
                 self.send("Ждут разбора или ответа:\n" + "\n".join(lines))
         elif cmd == "/newday":
             self.send(f"Теперь новый день начинается сам в {self.s.setting('day_start')}.")
@@ -590,6 +606,60 @@ class FoodBot:
         log.info("Записан вариант %s: %s", n, title)
 
     # ---------------- вопросы ----------------
+    def set_meal_time(self, e, when):
+        e["time"] = self.stamp(when)
+        e["day"] = assign_day(when, self.t("day_start"))
+        self.s.day(e["day"])
+        self.s.touch(e)
+
+    def ask_meal_times(self, groups):
+        for (name, calendar_day), group in groups.items():
+            q = self.send(f"🕒 {name.capitalize()} {calendar_day[8:10]}.{calendar_day[5:7]} — во сколько? "
+                          "Ответь на этот вопрос временем, например 08:30. "
+                          "Без ответа оставлю время сообщения.", reply_to=group[0]["msg_id"])
+            for row in group:
+                row["time_question"] = str(q["message_id"])
+                self.s.touch(row)
+            self.asked = True
+
+    def handle_time_reply(self, text, reply, ts):
+        parsed = time_reply(text)
+        if not reply and not parsed:
+            return False
+        pending = {}
+        for e in self.s.entries:
+            key = str(e.get("time_question") or "")
+            if key and e["status"] in COUNTED:
+                pending.setdefault(key, []).append(e)
+        if not pending:
+            return False
+        if reply:
+            rows = pending.get(str(reply["message_id"]))
+            if not rows:
+                return False
+        elif len(pending) == 1:
+            rows = next(iter(pending.values()))
+        else:
+            self.send("Уточни время ответом на вопрос о конкретном приёме пищи.")
+            return True
+        if not parsed:
+            self.send("Ответь на исходный вопрос в формате ЧЧ:ММ, например 08:30.")
+            return True
+        for e in rows:
+            if parsed["explicit_date"]:
+                when = meal_time(ts, parsed)
+            else:
+                # Оставляем календарную дату приёма, даже если ответ пришёл завтра.
+                hour, minute = map(int, parsed["eaten_at"].split(":"))
+                when = as_moscow(e["time"]).replace(hour=hour, minute=minute)
+                if when > ts:
+                    when -= timedelta(days=1)
+            self.set_meal_time(e, when)
+            e["time_question"] = ""
+        self.send(f"✅ {when:%d.%m %H:%M} — " + ", ".join(r["item"] for r in rows)
+                  + "\n\n" + self.day_block(rows[0]["day"]))
+        return True
+
     def entry_by_question(self, msg_id):
         for e in self.s.entries:
             ids = [x for x in str(e.get("question_msg_id") or "").split(",") if x]
@@ -627,7 +697,7 @@ class FoodBot:
     def dictionary_text(self):
         rows = self.s.dictionary[-400:]
         return "\n".join(f"{r['_row']} | {r['place']} | {r['item']} | {r['variant']} | "
-                         f"{r['portion']} | {r['kcal']}" for r in rows)
+                         f"{r['portion']} | {r['kcal']} | {r['source']}" for r in rows)
 
     def history_text(self, days=4):
         since = (d_(self.today()) - timedelta(days=days)).isoformat()
@@ -660,22 +730,35 @@ class FoodBot:
         failed = []
         for e in sorted([x for x in self.s.entries if x["status"] == NEW],
                         key=lambda x: to_num(x["id"], 0)):
+            # При исчерпании дневной квоты не тратим запросы на каждом опросе.
+            busy = str(e.get("source", ""))
+            if busy.startswith(BUSY_SRC + " ") and busy[len(BUSY_SRC) + 1:] > self.stamp():
+                continue
             try:
                 self.analyze_entry(e)
             except Exception as ex:
                 log.exception("Ошибка разбора записи %s: %s", e["id"], ex)
                 failed.append(e)
-                if e.get("source") != BUSY_SRC and e["status"] == NEW:
-                    e["source"] = BUSY_SRC   # сообщаем один раз
+                if e["status"] == NEW:
+                    reason = str(ex)
+                    delay = 60 if any(x in reason for x in ("429", "403", "401", "GEMINI_API_KEY")) else 10
+                    e["source"] = BUSY_SRC + " " + self.stamp(self.now() + timedelta(minutes=delay))
                     self.s.touch(e)
-                    self.send("⏳ Gemini сейчас перегружен — запишу это, как только он ответит "
-                              "(попробую ещё несколько раз).", reply_to=to_num(e.get("msg_id")) or None)
+                    if not busy.startswith(BUSY_SRC):
+                        issue = "Gemini перегружен или недоступен"
+                        if "429" in reason:
+                            issue = "исчерпан лимит Gemini"
+                        elif any(x in reason for x in ("403", "401", "GEMINI_API_KEY")):
+                            issue = "нет доступа к Gemini, проверь ключ API"
+                        self.send(f"⏳ {issue}. Запись сохранена. Повторю через {delay} мин или позже. "
+                                  "Команды /day и /help доступны.", reply_to=to_num(e.get("msg_id")) or None)
         return failed
 
     def analyze_entry(self, e):
         media = self.media(e["kind"], e.get("file_id"))
         caption = e["text"]
-        res = self.ai.analyze(e["time"][11:16], caption, media, self.dictionary_text(),
+        sent = as_moscow(e.get("sent_at") or e["time"])
+        res = self.ai.analyze(self.stamp(sent), caption, media, self.dictionary_text(),
                               self.open_questions_text(), self.history_text(),
                               self.purchases_text())
         tr = str(res.get("transcript") or "").strip()
@@ -688,7 +771,7 @@ class FoodBot:
         if target and target["status"] == WAITING:
             e["status"] = ANSWER
             self.s.touch(e)
-            self.apply_answer(target, tr or caption, [], reply_to=e["msg_id"])
+            self.apply_answer(target, caption or tr, media, reply_to=e["msg_id"])
             # то же сообщение может уточнять и другие записи («вчера был он же»)
             res["items"] = [it for it in (res.get("items") or [])
                             if self.retro_target(it, e) and self.s.entry(it["updates_id"]) is not target]
@@ -724,6 +807,7 @@ class FoodBot:
             return
 
         rows, retro, used = [], [], False
+        groups = {}
         for it in items:
             old = self.retro_target(it, e)
             if old:
@@ -735,9 +819,22 @@ class FoodBot:
                 tgt, used = e, True
             else:
                 tgt = self.s.add_entry(
-                    day=e["day"], time=e["time"], kind=e["kind"], text=e["text"],
+                    day=assign_day(sent, self.t("day_start")), time=self.stamp(sent),
+                    sent_at=self.stamp(sent), kind=e["kind"], text=e["text"],
                     msg_id=e["msg_id"], file_id=e.get("file_id", ""),
                     media_group=e.get("media_group", ""))
+            if old and (it.get("eaten_at") or it.get("minutes_ago") is not None):
+                if it.get("minutes_ago") is not None:
+                    self.set_meal_time(tgt, meal_time(sent, it))
+                elif CLOCK.fullmatch(str(it["eaten_at"])):
+                    hour, minute = map(int, it["eaten_at"].split(":"))
+                    self.set_meal_time(tgt, as_moscow(old["time"]).replace(hour=hour, minute=minute))
+            if not old:
+                when = meal_time(sent, it)
+                self.set_meal_time(tgt, when)
+                if (it.get("meal") in MEALS and not CLOCK.fullmatch(str(it.get("eaten_at")))
+                        and it.get("minutes_ago") is None):
+                    groups.setdefault((it["meal"], self.stamp(when)[:10]), []).append(tgt)
             self.apply_item(tgt, it)
             rows.append(tgt)
         if not used:
@@ -754,14 +851,16 @@ class FoodBot:
             total_day = e["day"]
         lines = []
         for r in rows:
-            approx = "~" if r["status"] != OK else ""
+            approx = "~" if self.estimated(r) else ""
+            clock = r["time"][11:16] if r["day"] == total_day else r["time"][5:16]
             tail = "  ❓ уточню ниже" if r["status"] == NEED_ASK else ""
-            lines.append(f"• {self.label(r)} — {approx}{fmt_num(r['kcal'], 'ккал')} ккал "
+            lines.append(f"• {clock} {self.label(r)} — {approx}{fmt_num(r['kcal'], 'ккал')} ккал "
                          f"(Б {fmt_num(r['protein'], 'г')} · Ж {fmt_num(r['fat'], 'г')} · "
                          f"У {fmt_num(r['carbs'], 'г')}){tail}")
         warn = self.limit_warnings(rows, total_day)
         text = (f"{head}\n" + "\n".join(lines) + ("\n\n" + "\n".join(warn) if warn else "")
-                + "\n\n" + self.day_block(total_day))
+                + "\n\n" + "\n\n".join(self.day_block(day) for day in
+                                          sorted({row["day"] for row in rows}, reverse=True)))
         old_reply = str(e.get("reply_msg_id") or "")
         if edited and old_reply and self.tg.edit_text(self.chat_id, old_reply, text):
             reply_id = old_reply   # исправили свой прежний ответ вместо нового сообщения
@@ -773,6 +872,7 @@ class FoodBot:
         for r in rows:
             if r["status"] == NEED_ASK:
                 self.ask(r)
+        self.ask_meal_times(groups)
 
     def retro_target(self, it, e):
         """Запись из истории, которую уточняет это сообщение (если ИИ так решил)."""
@@ -789,6 +889,8 @@ class FoodBot:
             old[k] = ""
         self.s.touch(old)
         new = self.s.add_entry(day=old["day"], time=old["time"], kind=old["kind"],
+                               sent_at=old.get("sent_at") or old["time"],
+                               time_question=old.get("time_question", ""),
                                text=(old["text"] + (f" | уточнено: {extra}" if extra else "")),
                                msg_id=old["msg_id"], file_id=old.get("file_id", ""),
                                answers=old.get("answers", ""))
@@ -799,36 +901,40 @@ class FoodBot:
         e.update({k: it[k] for k in ("item", "place", "variant", "amount", "grams")})
         nutr = dict(it["nutrients"])
         source = it["source"]
-        drow = self.dict_row(it.get("dict_id")) if it["complete"] else None
+        if source == "сайт" and not getattr(self.ai, "web_search", True):
+            source = "оценка"
+        label = read_label(it.get("label"), it["grams"])
+        drow = self.match_product(it) if it["complete"] else None
         same = self.s.entry(it.get("same_as_id")) if it.get("same_as_id") and it["complete"] else None
-        if same and same is not e and same["status"] in FOOD_DONE and not drow:
-            ratio = 1.0
-            sg, ig = to_num(same.get("grams"), 0), to_num(it.get("grams"), 0)
-            if sg and ig and abs(ig / sg - 1) > 0.05:
-                ratio = ig / sg
-            nutr = {k: round((to_num(same.get(k), 0) or 0) * ratio, 1) for k in NUTRIENTS}
-            source = "как раньше"
-        elif drow:
-            ratio = 1.0
-            dg, ig = to_num(drow.get("grams"), 0), to_num(it.get("grams"), 0)
-            if dg and ig and abs(ig / dg - 1) > 0.05:
-                ratio = ig / dg
-            nutr = {k: round((to_num(drow.get(k), 0) or 0) * ratio, 1) for k in NUTRIENTS}
-            source = "справочник"
+        if label:
+            nutr.update(label)
+            source = "этикетка"
+        elif drow or (same and same is not e and same["status"] in FOOD_DONE):
+            ref = drow or same
+            grams = to_num(ref.get("grams"), 0)
+            ratio = it["grams"] / grams if grams and it["grams"] else 1
+            nutr = {k: round((to_num(ref.get(k), 0) or 0) * ratio, 1) for k in NUTRIENTS}
+            source = "справочник" if drow else "как раньше"
+            if ref.get("source") == "оценка" or ref.get("status") == APPROX:
+                source = "оценка"
+        elif it.get("needs_label") or source == "этикетка" or it.get("label") is not None:
+            source = "оценка"
+            question = LABEL_QUESTION
+            if not it["complete"] and it["question"] and "этикет" not in it["question"].lower():
+                question = it["question"] + " " + question
+            it = dict(it, complete=False, question=question, options=[SKIP_LABEL])
+        elif source == "справочник":
+            source = "оценка"
         for k in NUTRIENTS:
             e[k] = nutr.get(k, 0)
         e["source"] = source
         if it["complete"]:
             e["status"], e["question"], e["options"] = OK, "", ""
-            if source != "справочник" and e["place"] and e["place"].lower() != "дом":
+            if source in ("этикетка", "сайт") and e["place"] and e["place"].lower() != "дом":
                 self.save_to_dict(e)
         else:
             e["status"], e["question"] = NEED_ASK, it["question"]
             e["options"] = " | ".join(it["options"])
-        if it.get("yesterday"):
-            prev = (d_(e["day"]) - timedelta(days=1)).isoformat()
-            e["day"] = prev
-            self.s.day(prev)
         self.s.touch(e)
 
     def dict_row(self, row_id):
@@ -839,16 +945,48 @@ class FoodBot:
                 return r
         return None
 
+    @staticmethod
+    def product_key(row):
+        return tuple(" ".join(str(row.get(k) or "").casefold().split())
+                     for k in ("place", "item", "variant"))
+
+    @staticmethod
+    def liquid(row):
+        return bool(re.search(r"(?<![а-я])(?:мл|л|ml|l)\b",
+                              str(row.get("portion") or row.get("amount") or ""), re.I))
+
+    def match_product(self, it):
+        key = self.product_key(it)
+        ref = self.dict_row(it.get("dict_id"))
+        if ref and self.product_key(ref) != key:
+            ref = None
+        if it["grams"] > 0 and key[1] and key[0] not in ("", "дом"):
+            # Точное совпадение можно использовать, даже если модель не вернула номер строки.
+            for r in reversed(self.s.dictionary):
+                if (r["source"] == "этикетка" and self.product_key(r) == key
+                        and self.liquid(r) == self.liquid(it) and to_num(r["grams"], 0) > 0):
+                    return r
+        if ref and (self.liquid(ref) != self.liquid(it) or ref["source"] == "оценка"):
+            return None
+        return ref
+
     def save_to_dict(self, e):
-        key = (e["place"].lower(), e["item"].lower(), e["variant"].lower(), e["amount"].lower())
-        for r in self.s.dictionary:
-            if (str(r["place"]).lower(), str(r["item"]).lower(), str(r["variant"]).lower(),
-                    str(r["portion"]).lower()) == key:
-                return
+        key = self.product_key(e)
+        if not key[1] or not e["grams"]:
+            return
         row = {"place": e["place"], "item": e["item"], "variant": e["variant"],
                "portion": e["amount"], "grams": e["grams"], "source": e["source"],
                "added": self.now().strftime("%Y-%m-%d")}
         row.update({k: e[k] for k in NUTRIENTS})
+        for r in reversed(self.s.dictionary):
+            if self.product_key(r) != key or self.liquid(r) != self.liquid(e):
+                continue
+            if e["source"] == "этикетка":
+                if r["source"] == "этикетка" or r["portion"] == e["amount"]:
+                    self.s.update_dict(r, row)
+                    return
+            elif r["portion"] == e["amount"]:
+                return
         self.s.add_dict(row)
 
     def apply_answer(self, e, text, media, reply_to=None):
@@ -857,7 +995,15 @@ class FoodBot:
         if e.get("source") == RECEIPT_SRC:
             self.receipt_answer(e, text, "текст", "", reply_to)
             return
+        if LABEL_QUESTION in str(e["question"]) and text.lower().strip() in (
+                SKIP_LABEL.lower(), "нет этикетки", "без этикетки", "нет упаковки"):
+            e.update(status=APPROX, source="оценка", question="", options="")
+            self.s.touch(e)
+            self.send(f"≈ {self.label(e)} — оставил оценку.\n\n" + self.day_block(e["day"]),
+                      reply_to=reply_to)
+            return
         item_cur = {k: e.get(k) for k in ("item", "place", "variant", "amount", "grams")}
+        item_cur["question"] = e["question"]
         try:
             res = self.ai.refine(e["text"], item_cur, e.get("answers") or "", text, media,
                                  self.dictionary_text(), self.history_text(), self.purchases_text())
@@ -868,9 +1014,18 @@ class FoodBot:
             return
         ans = str(res.get("answer_text") or text or "(голос)").strip()
         e["answers"] = (str(e.get("answers") or "") + f"В: {e['question']} — О: {ans}\n")
-        self.apply_item(e, res["item"])
+        refined = res["item"]
+        if refined.get("label") and not refined.get("grams") and e.get("grams"):
+            refined.update(grams=e["grams"], amount=e["amount"])
+        if refined.get("eaten_at") and CLOCK.fullmatch(str(refined["eaten_at"])) and re.search(
+                r"\b\d{1,2}:\d{2}\b", text):
+            hour, minute = map(int, refined["eaten_at"].split(":"))
+            self.set_meal_time(e, as_moscow(e["time"]).replace(hour=hour, minute=minute))
+            e["time_question"] = ""
+        self.apply_item(e, refined)
         if e["status"] == OK:
-            self.send(f"✅ {self.label(e)} — {fmt_num(e['kcal'], 'ккал')} ккал "
+            mark = "≈" if self.estimated(e) else "✅"
+            self.send(f"{mark} {self.label(e)} — {fmt_num(e['kcal'], 'ккал')} ккал "
                       f"(Б {fmt_num(e['protein'], 'г')} · Ж {fmt_num(e['fat'], 'г')} · "
                       f"У {fmt_num(e['carbs'], 'г')})\n\n"
                       + "".join(w + "\n\n" for w in self.limit_warnings([e], e["day"]))
@@ -879,7 +1034,7 @@ class FoodBot:
         else:
             self.ask(e)
 
-    def receipt_answer(self, e, text, kind, file_id, msg_id):
+    def receipt_answer(self, e, text, kind, file_id, msg_id, sent=None):
         """Ответ на «что из чека съел» — это новая запись еды (с покупками в подсказке)."""
         if str(self.s.state.get("awaiting")) == str(e["id"]):
             self.s.set_state("awaiting", "")
@@ -889,7 +1044,9 @@ class FoodBot:
         if kind == "текст" and text.strip().lower().rstrip(".!") in ("ничего не ел", "ничего", "нет"):
             self.send("Ок, ничего не записываю 👌", reply_to=msg_id)
             return
-        self.s.add_entry(day=e["day"], time=self.stamp(), kind=kind,
+        sent = sent or self.now()
+        self.s.add_entry(day=assign_day(sent, self.t("day_start")), time=self.stamp(sent),
+                         sent_at=self.stamp(sent), kind=kind,
                          text=(text + " (из чека)").strip(), status=NEW,
                          msg_id=msg_id or e["msg_id"], file_id=file_id)
 
@@ -934,7 +1091,7 @@ class FoodBot:
         label = "Сегодня" if day == self.today() else f"За {fmt_day(day)}"
         live = not self.day_over(day, self.now())
         out = [f"📊 {label}:"] + self.norms_block(totals, live=live)
-        if any(e["status"] != OK for e in food):
+        if any(self.estimated(e) for e in food):
             out.append("≈ часть позиций примерные")
         return "\n".join(out)
 
@@ -977,6 +1134,10 @@ class FoodBot:
             self.s.set_state("awaiting", "")
 
     # ---------------- отчёт ----------------
+    @staticmethod
+    def estimated(e):
+        return e["status"] != OK or e.get("source") == "оценка"
+
     def label(self, e) -> str:
         s = e.get("item") or ""
         if e.get("variant"):
@@ -1033,12 +1194,12 @@ class FoodBot:
         approx = False
         for e in food:
             mark = ""
-            if e["status"] != OK:
+            if self.estimated(e):
                 mark, approx = " ≈", True
             out.append(f"{e['time'][11:16]} {self.label(e) or e['text'][:50]} — "
                        f"{fmt_num(e.get('kcal'), 'ккал')} ккал{mark}")
         if approx:
-            out += ["", "≈ — ждут уточнения, значения примерные."]
+            out += ["", "≈ — значения примерные."]
         return "\n".join(out)
 
     def summary_text(self, day) -> str:
@@ -1049,10 +1210,10 @@ class FoodBot:
         approx = False
         for e in food:
             mark = ""
-            if e["status"] != OK:
+            if self.estimated(e):
                 mark, approx = " ≈", True
             out.append(f"{e['time'][11:16]} {self.label(e) or e['text'][:50]} — "
                        f"{fmt_num(e.get('kcal'), 'ккал')} ккал{mark}")
         if approx:
-            out += ["", "≈ — без уточнения, значения примерные. На вопрос можно ответить и сейчас."]
+            out += ["", "≈ — значения примерные. На открытые вопросы можно ответить и сейчас."]
         return "\n".join(out)
