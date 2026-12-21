@@ -470,13 +470,6 @@ def test_store_helpers():
     assert parse_json('Вот: {"a": 2} готово') == {"a": 2}
 
 
-if __name__ == "__main__":
-    for name, fn in list(globals().items()):
-        if name.startswith("test_"):
-            fn()
-            print("OK", name)
-
-
 def test_supp_training_slot():
     from bot.logic import supp_slots
     assert supp_slots("креатин перед тренировкой") == ["тренировка"]
@@ -580,3 +573,167 @@ def test_late_album_photo_redoes_analysis():
     assert [e["item"] for e in ok] == ["Позиция 1", "Позиция 2"], [(e["item"], e["status"]) for e in s.entries]
     assert ok[0]["file_id"] == "f1,f2"
     assert any(mid == reply and "Позиция 2" in t for mid, t in getattr(tg, "edits", [])), "ответ обновился"
+
+
+def test_receiver_fallback():
+    from bot.main import pending_updates, handle_all, receiver_alive
+    from datetime import datetime, timezone
+    s, tg, ai, bot, clock = make()
+    s.set_state("last_update_id", 950)
+    updates = [dict(msg(i, T(9, 12), "/day"), update_id=i) for i in (30, 31)]
+    offsets = []
+    def get(offset):
+        offsets.append(offset)
+        return [u for u in updates if u["update_id"] >= offset]
+    tg.get_updates = get
+    assert pending_updates(s, tg, True) == [] and offsets == []
+    assert handle_all(bot, pending_updates(s, tg, False)) == 2
+    assert len(tg.sent) == 2 and s.state["last_update_id"] == 31
+    assert pending_updates(s, tg, False) == [] and offsets == [0, 0, 32]
+    s.inbox = [{"update_id": 32, "update": {"update_id": 32}}]
+    assert pending_updates(s, tg, False) == [{"update_id": 32}]
+    assert not receiver_alive("bad") and not receiver_alive("2025-03-01")
+    assert receiver_alive(datetime.now(timezone.utc).isoformat())
+
+
+def test_separate_meal_times_and_days():
+    s, tg, ai, bot, clock = make()
+    ai.analyze = lambda *args: {"items": [
+        item("Ужин", 400, yesterday=True, eaten_at="19:00"),
+        item("Яйца", 200, eaten_at="8:30"),
+        item("Банан", 105, eaten_at="08:30"),
+        item("Курица", 220, eaten_at="14:00"),
+        item("Яблоко", 60, minutes_ago=120),
+        item("Вода", 0)]}
+    run(bot, clock, T(9, 19), msg(1, T(9, 18), "вчера в 19:00 ужин, в 8:30 яйца и банан, "
+                                              "в 14:00 курица, два часа назад яблоко и сейчас вода"))
+    assert [e["time"] for e in s.entries] == ["2026-11-08 19:00"] + [
+        "2026-11-09 " + t for t in ("08:30", "08:30", "14:00", "16:00", "18:00")]
+    assert all(e["sent_at"] == "2026-11-09 18:00" for e in s.entries)
+    assert len(s.entries_of("2026-11-09")) == 5
+    assert "08:30 Яйца" in bot.day_report("2026-11-09")
+    assert "Калории: 585" in bot.day_report("2026-11-09")
+
+
+def test_midnight_and_day_start():
+    from bot.meals import meal_time
+    assert meal_time(T(9, 1), {"yesterday": True, "eaten_at": "19:00"}) == T(8, 19)
+    assert meal_time(T(9, 1), {"eaten_at": "23:45"}) == T(8, 23, 45)
+    assert meal_time(T(9, 1), {"minutes_ago": 120}) == T(8, 23)
+    for value in ("24:00", "17:61", "", None):
+        assert meal_time(T(9, 18), {"eaten_at": value}) == T(9, 18)
+    s, tg, ai, bot, clock = make()
+    ai.analyze = lambda *a: {"items": [item("А", 120, eaten_at="04:59"),
+                                        item("Б", 120, eaten_at="05:00")]}
+    run(bot, clock, T(9, 10), msg(1, T(9, 9), "А и Б"))
+    assert [(e["day"], e["time"]) for e in s.entries] == [
+        ("2026-11-08", "2026-11-09 04:59"), ("2026-11-09", "2026-11-09 05:00")]
+
+
+def test_time_questions_and_edit():
+    s, tg, ai, bot, clock = make()
+    ai.analyze = lambda *a: {"items": [item("Яйца", 210, meal="завтрак"),
+                                        item("Хлеб", 80, meal="завтрак"),
+                                        item("Рис", 400, meal="обед")]}
+    run(bot, clock, T(9, 18), msg(1, T(9, 17), "Завтрак яйца хлеб, обед рис"))
+    qs = [m for m in tg.sent if "во сколько" in m["text"]]
+    assert len(qs) == 2
+    run(bot, clock, T(9, 19), msg(2, T(9, 19), "8:15", reply_to=qs[0]["id"]))
+    assert [e["time"][11:] for e in s.entries] == ["08:15", "08:15", "17:00"]
+    run(bot, clock, T(9, 20), msg(3, T(9, 20), "в 13:30"))
+    assert len(s.entries) == 3 and s.entry(3)["time"] == "2026-11-09 13:30"
+    ai.analyze = lambda *a: {"items": [item("Рис", 330, minutes_ago=60)]}
+    run(bot, clock, T(9, 21), msg(1, T(9, 17), "час назад рис", edited=True))
+    assert s.entry(4)["time"] == "2026-11-09 16:00"
+
+
+def test_label_reply_and_reuse():
+    s, tg, ai, bot, clock = make()
+    label = dict(basis=100, kcal=80, protein="8,5", fat=2, carbs=7)
+    def yogurt(**opts):
+        return item("Йогурт", 999, source="оценка", needs_label=True, **opts)
+    ai.analyze = lambda *a: {"items": [yogurt(eaten_at="08:20")]}
+    run(bot, clock, T(9, 12), msg(1, T(9, 12), "в 8:20 йогурт 300 г"))
+    q = tg.sent[-1]
+    assert "фото этикетки" in q["text"] and not s.dictionary
+    def refine(text, it, hist, answer, media, *args):
+        assert media and media[0][1] == "image/jpeg"
+        return {"item": yogurt(label=label)}
+    ai.refine = refine
+    run(bot, clock, T(9, 13), msg(2, T(9, 13), "", reply_to=q["id"], photo=True))
+    assert len(s.entries) == 1 and len(s.dictionary) == 1
+    e = s.entry(1)
+    assert e["source"] == "этикетка" and e["time"] == "2026-11-09 08:20"
+    assert e["kcal"] == 240 and e["protein"] == 25.5
+    ai.analyze = lambda *a: {"items": [yogurt(grams=290, amount="290 г")]}
+    run(bot, clock, T(9, 14), msg(3, T(9, 14), "Йогурт 290 г"))
+    assert s.entry(2)["source"] == "справочник" and s.entry(2)["kcal"] == 232
+    assert len(s.dictionary) == 1
+    ai.analyze = lambda *a: {"items": [yogurt(label=dict(label, kcal=90), dict_id=2)]}
+    run(bot, clock, T(9, 15), msg(4, T(9, 15), "Новая упаковка", photo=True))
+    assert len(s.dictionary) == 1 and s.dictionary[0]["kcal"] == 270
+    assert s.entry(1)["kcal"] == 240
+    ai.analyze = lambda *a: {"items": [yogurt(variant="малина", dict_id=2)]}
+    run(bot, clock, T(9, 16), msg(5, T(9, 16), "Йогурт малина"))
+    assert s.entry(4)["status"] == "ждёт ответа"
+    run(bot, clock, T(9, 16), msg(6, T(9, 16), "Оставить оценку", reply_to=tg.sent[-1]["id"]))
+    assert s.entry(4)["status"] == "примерно" and len(s.dictionary) == 1
+
+
+def test_label_unreadable_or_missing():
+    from bot.meals import read_label
+    assert read_label(dict(basis=100, protein=15, fat=3, carbs=21), 150) is None
+    assert read_label(dict(basis=0, kcal=12, protein=0, fat=0, carbs=3), 150) is None
+    s, tg, ai, bot, clock = make()
+    ai.analyze = lambda *a: {"items": [item("Хлеб", 300, source="этикетка", label={})]}
+    run(bot, clock, T(9, 12), msg(1, T(9, 12), "хлеб", photo=True))
+    assert not s.dictionary and "этикетки" in tg.sent[-1]["text"]
+    ai.analyze = lambda *a: {"items": [item("Суп", 300, source="оценка")]}
+    run(bot, clock, T(9, 13), msg(2, T(9, 13), "суп"))
+    assert not s.dictionary and "≈" in bot.day_report("2026-11-09")
+
+
+def test_real_prompt_and_disabled_search():
+    from bot.gemini import Gemini
+    model = Gemini("offline", "main", web_search=False)
+    def fake_call(parts, use_search):
+        assert not use_search
+        assert "2026-11-09 18:00" in parts[0]["text"]
+        return {"need_search": True, "items": [{"item": "рис", "minutes_ago": 45,
+                "meal": "обед", "needs_label": True, "complete": True}]}
+    model._call = fake_call
+    res = model.analyze("2026-11-09 18:00", "45 минут назад рис", [], "", "")
+    assert res["items"][0]["minutes_ago"] == 45 and res["items"][0]["needs_label"]
+
+
+def test_free_defaults_and_missing_key():
+    from unittest.mock import patch
+    from bot.main import make_ai
+    s, tg, ai, bot, clock = make()
+    s.settings.update(web_search="да", fallback_model="")
+    with patch.dict("os.environ", {}, clear=True):
+        bot.ai = make_ai(s)
+        assert not bot.ai.web_search and bot.ai.fallback == "gemini-3.5-flash-lite"
+        run(bot, clock, T(9, 12), msg(1, T(9, 12), "йогурт"))
+        assert "ключ API" in tg.sent[-1]["text"] and s.entry(1)["status"] == "новая"
+        run(bot, clock, T(9, 12, 1), msg(2, T(9, 12, 1), "/day"))
+        assert tg.sent[-1]["text"].startswith("📊")
+        run(bot, clock, T(9, 12, 2), msg(3, T(9, 12, 2), "/help"))
+        assert "08:30" in tg.sent[-1]["text"]
+
+
+def test_gemini_retry_delay():
+    s, tg, ai, bot, clock = make()
+    run(bot, clock, T(9, 12), msg(1, T(9, 12), "boom"))
+    run(bot, clock, T(9, 12, 5))
+    assert ai.calls == 1
+    ai.analyze = lambda *a: {"items": [item("Яйца", 220, minutes_ago=15)]}
+    run(bot, clock, T(9, 12, 10))
+    assert len(s.entries) == 1 and s.entry(1)["time"] == "2026-11-09 11:45"
+
+
+if __name__ == "__main__":
+    for name, fn in list(globals().items()):
+        if name.startswith("test_"):
+            fn()
+            print("OK", name)

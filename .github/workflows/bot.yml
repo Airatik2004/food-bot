@@ -1,14 +1,21 @@
 name: food-bot
 
 on:
+  push:
+    branches: [main]
+    paths: ["bot/**", "tests/**", ".github/workflows/bot.yml"]
+  pull_request:
+    branches: [main]
   schedule:
-    # Время в UTC (Москва = UTC+3). GitHub может запускать с опозданием на 5–20 минут.
-    - cron: "1 2 * * *"           # 05:01 МСК — итог за прошедший день (GitHub часто опаздывает;
-    - cron: "37 2 * * *"          # основной будильник — Apps Script, файл Daily.gs)
+    # Резерв, если Apps Script перестал отвечать. Время UTC.
+    - cron: "1,6,11,16,21,26,31,36,41,46,51,56 * * * *"
   workflow_dispatch: {}           # ручной запуск и запуск приёмщиком после каждого сообщения
 
+permissions:
+  contents: read
+
 concurrency:
-  group: food-bot
+  group: food-bot${{ github.event.pull_request.number }}
   cancel-in-progress: false
 
 jobs:
@@ -29,10 +36,14 @@ jobs:
           key: venv-${{ runner.os }}-${{ steps.py.outputs.python-version }}-${{ hashFiles('requirements.txt') }}
       - if: steps.venv.outputs.cache-hit != 'true'
         run: python -m venv .venv && .venv/bin/pip install -q -r requirements.txt
-      - run: .venv/bin/python -m bot.main
+      - if: github.event_name == 'push' || github.event_name == 'pull_request'
+        run: .venv/bin/python tests/test_logic.py
+      - if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        run: .venv/bin/python -m bot.main
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          GEMINI_ALLOW_SEARCH: ${{ vars.GEMINI_ALLOW_SEARCH }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
           SPREADSHEET_ID: ${{ secrets.SPREADSHEET_ID }}

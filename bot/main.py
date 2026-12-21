@@ -79,9 +79,29 @@ def handle_all(bot: FoodBot, updates) -> int:
     return n
 
 
-def poll(bot: FoodBot, tg: Telegram, timeout=0) -> int:
-    offset = int(to_num(bot.s.state.get("last_update_id"), 0)) + 1
-    return handle_all(bot, tg.get_updates(offset, timeout=timeout))
+def pending_updates(store, tg, via_script):
+    """Сперва забираем сохранённые сообщения. Не подтверждаем их до записи в таблицу."""
+    last = int(to_num(store.state.get("last_update_id"), 0))
+    saved = [x["update"] for x in store.inbox]
+    if saved:
+        return [u for u in saved if u["update_id"] > last]
+    if via_script:
+        return []
+    # После недельного перерыва Telegram может начать нумерацию с меньшего
+    # числа. Первый запрос со старым offset сразу уничтожил бы такие сообщения.
+    batch = tg.get_updates(0)
+    if not batch:
+        return []
+    ids = [u["update_id"] for u in batch]
+    if max(ids) < last:
+        log.info("Telegram начал новую последовательность обновлений")
+        store.set_state("last_update_id", 0)
+        return batch
+    fresh = [u for u in batch if u["update_id"] > last]
+    if not fresh:
+        # Всё уже сохранено предыдущим запуском. Подтверждаем только этот пакет.
+        return tg.get_updates(max(ids) + 1)
+    return fresh
 
 
 def receiver_alive(stamp, minutes=10) -> bool:
@@ -90,54 +110,54 @@ def receiver_alive(stamp, minutes=10) -> bool:
         t = datetime.fromisoformat(str(stamp).strip().replace("Z", "+00:00"))
     except ValueError:
         return False
-    return datetime.now(timezone.utc) - t < timedelta(minutes=minutes)
+    if not t.tzinfo:
+        return False
+    return timedelta(minutes=-1) <= datetime.now(timezone.utc) - t < timedelta(minutes=minutes)
 
 
-def step(bot: FoodBot, store, retries=2, pause=45):
+def step(bot: FoodBot, store):
+    # Не ждём освобождения квоты внутри запуска. Записи с ошибками остаются в очереди.
     if bot.chat_id:
-        failed = bot.process_new()   # сразу разобрать новые записи и ответить
-        for _ in range(retries):     # Gemini перегружен — подождать и попробовать ещё
-            if not failed:
-                break
-            store.flush()
-            time.sleep(pause)
-            failed = bot.process_new()
-        bot.tick()          # итоги дня
+        bot.process_new()
+        bot.tick()
     store.flush()
+
+
+def make_ai(store):
+    # Старое «да» в таблице само по себе не включает платный инструмент.
+    search = env("GEMINI_ALLOW_SEARCH", required=False) == "1" and str(
+        store.setting("web_search")).strip().lower() in ("да", "yes", "1", "true")
+    ai = Gemini(env("GEMINI_API_KEY", required=False), str(store.setting("model")).strip(),
+                web_search=search)
+    ai.fallback = str(store.setting("fallback_model") or "").strip() or "gemini-3.5-flash-lite"
+    if ai.fallback == ai.model:
+        ai.fallback = ""
+    return ai
 
 
 def main():
     tg = Telegram(env("TELEGRAM_TOKEN"))
     store = SheetStore(service_account(), env("SPREADSHEET_ID")).load()
-    ai = Gemini(env("GEMINI_API_KEY"), str(store.setting("model")).strip(),
-                web_search=str(store.setting("web_search")).strip().lower() in ("да", "yes", "1", "true"))
-    ai.fallback = str(store.setting("fallback_model") or "").strip()
+    ai = make_ai(store)
     bot = FoodBot(store, tg, ai, env("TELEGRAM_CHAT_ID", required=False))
 
-    if receiver_alive(store.state.get("receiver")):
-        # Режим «приёмщика»: Apps Script раз в минуту забирает сообщения у Telegram,
-        # складывает их в лист «Входящие» и запускает этот workflow.
-        last = int(to_num(store.state.get("last_update_id"), 0))
-        fresh = [x["update"] for x in store.inbox if x["update_id"] > last]
-        with Typing(tg, bot.chat_id, active=fresh):
-            handle_all(bot, fresh)
-            step(bot, store)
-        log.info("Готово (приёмщик)")
-        return
-
-    # Режим без приёмщика: забираем сообщения у Telegram сами.
-    offset = int(to_num(store.state.get("last_update_id"), 0)) + 1
-    updates = tg.get_updates(offset)
+    via_script = receiver_alive(store.state.get("receiver"))
+    updates = pending_updates(store, tg, via_script)
     with Typing(tg, bot.chat_id, active=updates):
-        handle_all(bot, updates)
+        count = handle_all(bot, updates)
+        store.flush()
         step(bot, store)
+    log.info("Получено обновлений: %s (%s)", count, "приёмщик" if via_script else "Telegram")
+    if via_script:
+        return
 
     # «Живое окно»: если бот только что задал вопросы или ты что-то ответил,
     # он ещё несколько минут слушает ответы в реальном времени.
-    window = float(to_num(store.setting("live_window"), 15)) * 60
+    window = min(5, float(to_num(store.setting("live_window"), 5))) * 60
     deadline = time.time() + window
     while bot.chat_id and (bot.asked or bot.activity) and time.time() < deadline:
-        if not any(e["status"] == "ждёт ответа" for e in store.entries):
+        if not any(e["status"] == "ждёт ответа" or (bot.asked and e.get("time_question"))
+                   for e in store.entries):
             break
         left = int(min(50, deadline - time.time()))
         if left <= 0:
@@ -146,6 +166,7 @@ def main():
         if updates:
             with Typing(tg, bot.chat_id):
                 handle_all(bot, updates)
+                store.flush()
                 step(bot, store)
     store.flush()
     log.info("Готово")
